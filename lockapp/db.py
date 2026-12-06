@@ -41,12 +41,15 @@ CREATE TABLE IF NOT EXISTS plans (
   created_at  TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS lockages (
-  id      INTEGER PRIMARY KEY AUTOINCREMENT,
-  plan_id INTEGER NOT NULL REFERENCES plans(id),
-  no      INTEGER NOT NULL,
-  mode    TEXT NOT NULL CHECK (mode IN ('single','combined')),
-  cost    REAL NOT NULL,
-  ops     TEXT NOT NULL,           -- JSON: [{"chamber","side","ships":[...]}]
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  plan_id     INTEGER NOT NULL REFERENCES plans(id),
+  no          INTEGER NOT NULL,
+  mode        TEXT NOT NULL CHECK (mode IN ('single','combined')),
+  cost        REAL NOT NULL,
+  ops         TEXT NOT NULL,       -- JSON: [{"chamber","side","ships":[...]}]
+  -- 办结标记：移船/切水位/推进与回报在同一事务内写入。
+  -- 为空且各室已报齐 = 中断遗留的「待办结」闸次。
+  executed_at TEXT,
   UNIQUE (plan_id, no)
 );
 CREATE TABLE IF NOT EXISTS reports (
@@ -64,9 +67,14 @@ def configure(path: str) -> None:
 
 
 @contextmanager
-def db():
+def db(immediate: bool = False):
     conn = sqlite3.connect(_PATH)
     conn.row_factory = sqlite3.Row
+    if immediate:
+        # 先拿写锁再读，避免两个并发回报都读到「未办结」后各执行一次，
+        # 导致移船/水位重复处理。
+        conn.isolation_level = None
+        conn.execute("BEGIN IMMEDIATE")
     try:
         yield conn
         conn.commit()
@@ -83,6 +91,21 @@ def init_db() -> None:
         os.makedirs(parent, exist_ok=True)
     with LOCK, db() as conn:
         conn.executescript(SCHEMA)
+        # 旧库升级：参赛代码建出的 lockages 没有 executed_at。
+        cols = {r["name"] for r in conn.execute(
+            "PRAGMA table_info(lockages)")}
+        if "executed_at" not in cols:
+            conn.execute("ALTER TABLE lockages ADD COLUMN executed_at TEXT")
+        # 旧实现里，非当前闸次与已结束方案的闸次必定已执行过，补上标记
+        # （当前闸次若报齐未办结，保持 NULL，作为待办结遗留状态）。
+        conn.execute(
+            "UPDATE lockages SET executed_at=?"
+            " WHERE executed_at IS NULL AND ("
+            "   plan_id IN (SELECT id FROM plans WHERE status='done')"
+            "   OR no < (SELECT current_no FROM plans p WHERE p.id=plan_id)"
+            " )",
+            (_now(),),
+        )
 
 
 def _now() -> str:
@@ -222,7 +245,7 @@ def latest_plan() -> dict | None:
 def plan_lockages(plan_id: int) -> list[dict]:
     with db() as conn:
         rows = conn.execute(
-            "SELECT id, no, mode, cost, ops FROM lockages"
+            "SELECT id, no, mode, cost, ops, executed_at FROM lockages"
             " WHERE plan_id=? ORDER BY no",
             (plan_id,),
         ).fetchall()
@@ -237,7 +260,7 @@ def plan_lockages(plan_id: int) -> list[dict]:
 def get_lockage(plan_id: int, no: int) -> dict | None:
     with db() as conn:
         row = conn.execute(
-            "SELECT id, no, mode, cost, ops FROM lockages"
+            "SELECT id, no, mode, cost, ops, executed_at FROM lockages"
             " WHERE plan_id=? AND no=?",
             (plan_id, no),
         ).fetchone()
@@ -258,17 +281,6 @@ def update_lockage_ops(lockage_id: int, ops: list[dict]) -> None:
 
 # ---------- 回报与执行 ----------
 
-def add_report(lockage_id: int, chamber_id: str) -> bool:
-    """登记某室回报；同室重报只算一次。返回是否为新回报。"""
-    with db() as conn:
-        cur = conn.execute(
-            "INSERT OR IGNORE INTO reports (lockage_id, chamber_id,"
-            " reported_at) VALUES (?,?,?)",
-            (lockage_id, chamber_id, _now()),
-        )
-        return cur.rowcount > 0
-
-
 def reports_for(lockage_id: int) -> list[str]:
     with db() as conn:
         rows = conn.execute(
@@ -278,42 +290,159 @@ def reports_for(lockage_id: int) -> list[str]:
     return [r["chamber_id"] for r in rows]
 
 
-def execute_lockage(plan_id: int, lockage: dict) -> dict:
-    """本闸各室报完：移出本批船、所用闸室水位切到对岸、推进到下一闸。"""
+def _needed_chambers(lockage: dict) -> list[str]:
+    return [op["chamber"] for op in lockage["ops"]]
+
+
+def lockage_is_complete(lockage: dict, reported: list[str]) -> bool:
+    needed = _needed_chambers(lockage)
+    return all(c in reported for c in needed)
+
+
+def _execute_lockage(conn, plan_id: int, lockage: dict) -> dict:
+    """在给定事务内移出本批船、切水位、推进到下一闸并打办结标记。"""
     passed: list[str] = []
     flipped: list[str] = []
-    with db() as conn:
-        for op in lockage["ops"]:
-            for sid in op["ships"]:
-                cur = conn.execute(
-                    "UPDATE ships SET status='passed'"
-                    " WHERE ship_id=? AND status='waiting'",
-                    (sid,),
-                )
-                if cur.rowcount:
-                    passed.append(sid)
-            flip_chamber(conn, op["chamber"])
-            flipped.append(op["chamber"])
-        row = conn.execute(
-            "SELECT MAX(no) AS mx FROM lockages WHERE plan_id=?",
-            (plan_id,),
-        ).fetchone()
-        if lockage["no"] >= row["mx"]:
-            conn.execute(
-                "UPDATE plans SET status='done' WHERE id=?", (plan_id,))
-            next_no = None
-        else:
-            next_no = lockage["no"] + 1
-            conn.execute(
-                "UPDATE plans SET current_no=? WHERE id=?",
-                (next_no, plan_id),
+    for op in lockage["ops"]:
+        for sid in op["ships"]:
+            cur = conn.execute(
+                "UPDATE ships SET status='passed'"
+                " WHERE ship_id=? AND status='waiting'",
+                (sid,),
             )
-        levels = {
-            r["id"]: r["level"]
-            for r in conn.execute("SELECT id, level FROM chambers")
-        }
+            if cur.rowcount:
+                passed.append(sid)
+        flip_chamber(conn, op["chamber"])
+        flipped.append(op["chamber"])
+    row = conn.execute(
+        "SELECT MAX(no) AS mx FROM lockages WHERE plan_id=?",
+        (plan_id,),
+    ).fetchone()
+    if lockage["no"] >= row["mx"]:
+        conn.execute(
+            "UPDATE plans SET status='done' WHERE id=?", (plan_id,))
+        next_no = None
+    else:
+        next_no = lockage["no"] + 1
+        conn.execute(
+            "UPDATE plans SET current_no=? WHERE id=?",
+            (next_no, plan_id),
+        )
+    conn.execute(
+        "UPDATE lockages SET executed_at=? WHERE id=?",
+        (_now(), lockage["id"]),
+    )
+    levels = {
+        r["id"]: r["level"]
+        for r in conn.execute("SELECT id, level FROM chambers")
+    }
     return {"passed": passed, "flipped": flipped, "next_no": next_no,
             "levels": levels}
+
+
+def record_report(plan_id: int, lockage: dict, chamber_id: str) -> dict:
+    """在同一事务内登记回报；各室报齐则同时办结本闸。
+
+    回报与办结（移船、切水位、推进/结束）要么全落库，要么全不落库，
+    避免末报已收下、却因进程中断而卡在「已报齐未办结」。
+    若该闸已办结（executed_at 非空），不会重复执行。
+    """
+    with db(immediate=True) as conn:
+        # 事务内重新读取，避免传入快照与库内不一致
+        plan = conn.execute(
+            "SELECT current_no, status FROM plans WHERE id=?",
+            (plan_id,),
+        ).fetchone()
+        row = conn.execute(
+            "SELECT id, no, mode, cost, ops, executed_at FROM lockages"
+            " WHERE id=?",
+            (lockage["id"],),
+        ).fetchone()
+        if row is None or plan is None:
+            return {
+                "stale": True,
+                "inserted": False,
+                "reported": [],
+                "needed": [],
+                "awaiting_reports": [],
+                "done": False,
+                "already_executed": False,
+                "outcome": None,
+            }
+        lk = dict(row)
+        lk["ops"] = json.loads(lk["ops"])
+        needed = _needed_chambers(lk)
+        reported = [r["chamber_id"] for r in conn.execute(
+            "SELECT chamber_id FROM reports WHERE lockage_id=?"
+            " ORDER BY rowid", (lk["id"],))]
+        # 跨进程并发下，方案可能已推进：旧闸不再收报、也不重复办结。
+        if (plan is None or plan["status"] != "active"
+                or plan["current_no"] != lk["no"]):
+            return {
+                "stale": True,
+                "inserted": False,
+                "reported": reported,
+                "needed": needed,
+                "awaiting_reports": [c for c in needed if c not in reported],
+                "done": lockage_is_complete(lk, reported),
+                "already_executed": lk["executed_at"] is not None,
+                "outcome": None,
+            }
+        inserted = conn.execute(
+            "INSERT OR IGNORE INTO reports (lockage_id, chamber_id,"
+            " reported_at) VALUES (?,?,?)",
+            (lk["id"], chamber_id, _now()),
+        ).rowcount > 0
+        reported = [r["chamber_id"] for r in conn.execute(
+            "SELECT chamber_id FROM reports WHERE lockage_id=?"
+            " ORDER BY rowid", (lk["id"],))]
+        done = all(c in reported for c in needed)
+        outcome = None
+        already_executed = lk["executed_at"] is not None
+        if done and not already_executed:
+            outcome = _execute_lockage(conn, plan_id, lk)
+    return {
+        "stale": False,
+        "inserted": inserted,
+        "reported": reported,
+        "needed": needed,
+        "awaiting_reports": [c for c in needed if c not in reported],
+        "done": done,
+        "already_executed": already_executed,
+        "outcome": outcome,
+    }
+
+
+def finalize_pending(plan_id: int) -> dict | None:
+    """把当前闸次「已报齐却未办结」的遗留状态一次办结。
+
+    用于旧库升级：末报已落库但办结标记为空（旧实现分两笔事务）。
+    无须重新回报。返回办结结果；当前闸次未报齐或已办结则返回 None。
+    """
+    with db(immediate=True) as conn:
+        plan = conn.execute(
+            "SELECT current_no FROM plans WHERE id=? AND status='active'",
+            (plan_id,),
+        ).fetchone()
+        if not plan:
+            return None
+        row = conn.execute(
+            "SELECT id, no, mode, cost, ops, executed_at FROM lockages"
+            " WHERE plan_id=? AND no=?",
+            (plan_id, plan["current_no"]),
+        ).fetchone()
+        if not row:
+            return None
+        lk = dict(row)
+        lk["ops"] = json.loads(lk["ops"])
+        if lk["executed_at"] is not None:
+            return None
+        reported = [r["chamber_id"] for r in conn.execute(
+            "SELECT chamber_id FROM reports WHERE lockage_id=?"
+            " ORDER BY rowid", (lk["id"],))]
+        if not lockage_is_complete(lk, reported):
+            return None
+        return _execute_lockage(conn, plan_id, lk)
 
 
 def reset_all() -> None:

@@ -36,6 +36,13 @@ def _lockage_view(lk: dict, current_no: int | None,
     }
     if reported is not None:
         view["reported"] = reported
+        needed = [op["chamber"] for op in lk["ops"]]
+        view["awaiting_reports"] = [c for c in needed if c not in reported]
+        # 各室已报齐、办结标记却未落库：中断遗留的待办结闸次。
+        view["pending_finalize"] = (
+            status == "current" and lk.get("executed_at") is None
+            and not view["awaiting_reports"]
+        )
     return view
 
 
@@ -66,6 +73,19 @@ def _plan_view(plan: dict) -> dict:
 
 def _current_lockage_of(plan: dict) -> dict | None:
     return db.get_lockage(plan["id"], plan["current_no"])
+
+
+def _pending_finalize(plan: dict) -> dict | None:
+    """当前闸各室已报齐却未办结（中断遗留）时，一次办结并返回结果。"""
+    return db.finalize_pending(plan["id"])
+
+
+def _execute_payload(outcome: dict) -> dict:
+    return {
+        "passed_ships": outcome["passed"],
+        "flipped_chambers": outcome["flipped"],
+        "levels": outcome["levels"],
+    }
 
 
 def create_app() -> FastAPI:
@@ -186,13 +206,17 @@ def create_app() -> FastAPI:
             return {"active": False, "message": "当前无在办闸次"}
         lk = _current_lockage_of(plan)
         reported = db.reports_for(lk["id"])
-        needed = [op["chamber"] for op in lk["ops"]]
+        view = _lockage_view(lk, plan["current_no"], reported)
         return {
             "active": True,
             "plan_id": plan["id"],
             "total_water": _r6(plan["total_water"]),
-            "lockage": _lockage_view(lk, plan["current_no"], reported),
-            "awaiting_reports": [c for c in needed if c not in reported],
+            "lockage": view,
+            "awaiting_reports": view["awaiting_reports"],
+            "pending_finalize": view["pending_finalize"],
+            "message": ("各室已报齐但尚未办结；值班员可 POST /finalize 续办"
+                        if view["pending_finalize"]
+                        else "按 awaiting_reports 逐室回报"),
         }
 
     # ---------- 回报 ----------
@@ -220,34 +244,77 @@ def create_app() -> FastAPI:
                 raise HTTPException(
                     409, f"闸室 {rep.chamber_id} 不参与第 {cur_no} 闸"
                          f"（本闸闸室：{needed}）")
-            inserted = db.add_report(lk["id"], rep.chamber_id)
-            reported = db.reports_for(lk["id"])
-            done = all(c in reported for c in needed)
+            # 回报与报齐后的办结（移船、切水位、推进/结束）在同一事务内落库，
+            # 中断后不会出现「已报齐却仍在候闸、下一闸未锁定」。
+            result = db.record_report(plan["id"], lk, rep.chamber_id)
+            if result["stale"]:
+                return {
+                    "accepted": False,
+                    "advanced": False,
+                    "message": "在办闸次已变化，请以 GET /current 为准",
+                }
+            reported = result["reported"]
+            outcome = result["outcome"]
             resp = {
                 "accepted": True,
-                "advanced": False,
+                "advanced": outcome is not None,
                 "lockage_no": cur_no,
                 "reported": reported,
-                "awaiting_reports": [c for c in needed if c not in reported],
-                "message": "回报已登记" if inserted
+                "awaiting_reports": result["awaiting_reports"],
+                "duplicate_report": not result["inserted"],
+                "message": "回报已登记" if result["inserted"]
                            else "该室本闸次已报过，重报只算一次",
             }
-            if not done:
+            if outcome is None:
+                if result["done"]:
+                    resp["message"] = ("本闸已办结，重报不重复执行，"
+                                       "也不记到下一闸")
                 return resp
-            # 本闸各室报完：移出本批船、水位切到对岸、推进下一闸
-            outcome = db.execute_lockage(plan["id"], lk)
-            resp["advanced"] = True
-            resp["executed"] = {
-                "passed_ships": outcome["passed"],
-                "flipped_chambers": outcome["flipped"],
-                "levels": outcome["levels"],
-            }
+            # 本闸各室报完：已在本事务内完成移船、切水位、推进/结束
+            resp["executed"] = _execute_payload(outcome)
+            prefix = ("该室本闸次已报过（重报只算一次），"
+                      if not result["inserted"] else "")
             if outcome["next_no"] is None:
-                resp["message"] = "本闸报完，方案执行完毕，所有船已送完"
+                resp["message"] = prefix + "本闸报完，方案执行完毕，所有船已送完"
                 resp["plan_status"] = "done"
             else:
                 nxt = db.get_lockage(plan["id"], outcome["next_no"])
-                resp["message"] = (f"本闸报完，已推进并锁定第 "
+                resp["message"] = (prefix + f"本闸报完，已推进并锁定第 "
+                                   f"{outcome['next_no']} 闸")
+                resp["next_lockage"] = _lockage_view(
+                    nxt, outcome["next_no"], [])
+            return resp
+
+    @app.post("/finalize", summary="续办中断遗留的待办结闸次"
+                                   "（各室已报齐、办结未落库）")
+    def finalize():
+        with db.LOCK:
+            plan = db.active_plan()
+            if not plan:
+                return {"finalized": False,
+                        "message": "当前无在办演练，无待办结闸次"}
+            outcome = _pending_finalize(plan)
+            if outcome is None:
+                lk = _current_lockage_of(plan)
+                reported = db.reports_for(lk["id"])
+                needed = [op["chamber"] for op in lk["ops"]]
+                return {
+                    "finalized": False,
+                    "message": "当前闸次尚未报齐（或已办结），无法续办",
+                    "awaiting_reports": [c for c in needed
+                                         if c not in reported],
+                }
+            resp = {
+                "finalized": True,
+                "executed": _execute_payload(outcome),
+            }
+            if outcome["next_no"] is None:
+                resp["message"] = ("遗留闸次已办结，方案执行完毕，"
+                                   "所有船已送完")
+                resp["plan_status"] = "done"
+            else:
+                nxt = db.get_lockage(plan["id"], outcome["next_no"])
+                resp["message"] = (f"遗留闸次已办结，已推进并锁定第 "
                                    f"{outcome['next_no']} 闸")
                 resp["next_lockage"] = _lockage_view(
                     nxt, outcome["next_no"], [])

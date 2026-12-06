@@ -233,6 +233,225 @@ def test_restart_resume(tmp_path, monkeypatch):
     assert c2.get("/state").json()["config"]["chambers"][0]["level"] == "down"
 
 
+# ---------- 末报中断：已报齐未办结 ----------
+
+def _record_last_report_without_execute(path, lockage_no, chamber_id):
+    """模拟旧实现：末报已提交，进程在办结前中断（未移船/切水位/推进）。"""
+    import sqlite3
+    conn = sqlite3.connect(path)
+    lockage_id = conn.execute(
+        "SELECT id FROM lockages WHERE no=?", (lockage_no,)).fetchone()[0]
+    conn.execute(
+        "INSERT OR IGNORE INTO reports (lockage_id, chamber_id, reported_at)"
+        " VALUES (?,?,?)", (lockage_id, chamber_id, "2026-01-01T00:00:00+00:00"))
+    # 旧库字段：executed_at 为 NULL 正是遗留状态
+    conn.execute("UPDATE lockages SET executed_at=NULL WHERE id=?",
+                 (lockage_id,))
+    conn.commit()
+    conn.close()
+
+
+def test_last_report_interrupted_reported_state_survives_restart(
+        tmp_path, monkeypatch):
+    path = str(tmp_path / "interrupted.db")
+    monkeypatch.setenv("LOCK_DB_PATH", path)
+    db.configure(path)
+
+    c1 = TestClient(create_app())
+    _config(c1)  # 联用一闸：A 上游、B 下游
+    _ship(c1, "s1", "up", 50)
+    _ship(c1, "s2", "down", 60)
+    c1.post("/open")
+    _report(c1, 1, "A")
+    _record_last_report_without_execute(path, 1, "B")
+
+    # 重启：已确认收到的末报必须保留，且能看出卡在待办结
+    c2 = TestClient(create_app())
+    cur = c2.get("/current").json()
+    assert cur["active"] and cur["lockage"]["no"] == 1
+    assert cur["lockage"]["reported"] == ["A", "B"]
+    assert cur["awaiting_reports"] == []
+    assert cur["pending_finalize"] is True
+    # 报齐前队伍与水位照旧
+    st = c2.get("/state").json()
+    assert [s["ship_id"] for s in st["queues"]["up"]] == ["s1"]
+    assert [s["ship_id"] for s in st["queues"]["down"]] == ["s2"]
+    levels = {c["id"]: c["level"] for c in st["config"]["chambers"]}
+    assert levels == {"A": "up", "B": "down"}
+
+    # 值班员查到待办结后接着办：无须重新回报
+    r = c2.post("/finalize").json()
+    assert r["finalized"] is True and r["plan_status"] == "done"
+    assert sorted(r["executed"]["passed_ships"]) == ["s1", "s2"]
+    assert r["executed"]["levels"] == {"A": "down", "B": "up"}
+    assert c2.get("/current").json()["active"] is False
+    st = c2.get("/state").json()
+    assert st["queues"]["up"] == [] and st["queues"]["down"] == []
+
+
+def test_interrupted_last_report_can_also_be_finalized_by_resending(
+        tmp_path, monkeypatch):
+    path = str(tmp_path / "resend.db")
+    monkeypatch.setenv("LOCK_DB_PATH", path)
+    db.configure(path)
+
+    c1 = TestClient(create_app())
+    _config(c1)
+    _ship(c1, "s1", "up", 50)
+    _ship(c1, "s2", "down", 60)
+    c1.post("/open")
+    _report(c1, 1, "A")
+    _record_last_report_without_execute(path, 1, "B")
+
+    c2 = TestClient(create_app())
+    # 重发末报：只算一次，但把遗留闸次接着办结
+    r = _report(c2, 1, "B").json()
+    assert r["accepted"] and r["advanced"] and r["plan_status"] == "done"
+    assert r["reported"] == ["A", "B"]
+    assert "重报只算一次" in r["message"]
+    assert sorted(r["executed"]["passed_ships"]) == ["s1", "s2"]
+    # 再重报一次：本轮已办结、无在办演练，拒绝且不重复办结
+    rr = _report(c2, 1, "B")
+    assert rr.status_code == 409
+    st = c2.get("/state").json()
+    assert st["active_plan"] is None
+    assert st["queues"]["up"] == [] and st["queues"]["down"] == []
+
+
+def test_duplicate_last_report_does_not_execute_next_lockage(
+        tmp_path, monkeypatch):
+    # 两闸单用：第 1 闸报齐后重报必须停在旧闸，不能把办结记到第 2 闸
+    path = str(tmp_path / "dup.db")
+    monkeypatch.setenv("LOCK_DB_PATH", path)
+    db.configure(path)
+    c = TestClient(create_app())
+    _config(c, a_level="up", b_level="up", a_cost=10, b_cost=10,
+            combined=100)
+    _ship(c, "s1", "up", 30)
+    _ship(c, "s2", "down", 30)
+    assert c.post("/open").json()["total_water"] == 20
+
+    r = _report(c, 1, "A").json()
+    assert r["advanced"] is True
+    assert r["next_lockage"]["no"] == 2 and r["next_lockage"]["status"] == "current"
+    # 第 2 闸尚未报，队伍只剩 s2，水位已切
+    st = c.get("/state").json()
+    assert [s["ship_id"] for s in st["queues"]["up"]] == []
+    assert [s["ship_id"] for s in st["queues"]["down"]] == ["s2"]
+
+    # 第 1 闸末报重发：旧闸次，不推进第 2 闸、不重复执行
+    before = c.get("/state").json()
+    r = _report(c, 1, "A").json()
+    assert r["accepted"] is False and r["advanced"] is False
+    assert c.get("/state").json() == before
+    assert c.get("/current").json()["lockage"]["no"] == 2
+
+    # 第 2 闸正常报完
+    r = _report(c, 2, "A").json()
+    assert r["advanced"] and r["plan_status"] == "done"
+
+
+def test_legacy_db_upgrade_finalizes_stuck_lockage_without_reports(
+        tmp_path, monkeypatch):
+    """旧 SQLite 卷：已报齐却卡住的闸次，升级后无须重新回报即可办结。"""
+    import sqlite3
+    path = str(tmp_path / "legacy.db")
+    monkeypatch.setenv("LOCK_DB_PATH", path)
+    db.configure(path)
+
+    # 先按旧结构建库并写入现场（无 executed_at 列）
+    c0 = TestClient(create_app())
+    _config(c0)
+    _ship(c0, "s1", "up", 50)
+    _ship(c0, "s2", "down", 60)
+    c0.post("/open")
+    _report(c0, 1, "A")
+    conn = sqlite3.connect(path)
+    # 回退成旧结构
+    conn.execute("DROP TABLE lockages")
+    conn.execute(
+        "CREATE TABLE lockages (id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " plan_id INTEGER NOT NULL REFERENCES plans(id),"
+        " no INTEGER NOT NULL, mode TEXT NOT NULL, cost REAL NOT NULL,"
+        " ops TEXT NOT NULL, UNIQUE (plan_id, no))")
+    # 重建第 1 闸原始 ops
+    import json as _json
+    conn.execute(
+        "INSERT INTO lockages (id, plan_id, no, mode, cost, ops)"
+        " VALUES (1, 1, 1, 'combined', 12, ?)",
+        (_json.dumps([
+            {"chamber": "A", "side": "up", "ships": ["s1"]},
+            {"chamber": "B", "side": "down", "ships": ["s2"]},
+        ]),))
+    # 旧实现分两笔事务：末报已提交，办结未执行
+    conn.execute("DELETE FROM reports")
+    conn.execute(
+        "INSERT INTO reports (lockage_id, chamber_id, reported_at)"
+        " VALUES (1, 'A', '2026-01-01T00:00:00+00:00'),"
+        "        (1, 'B', '2026-01-01T00:00:00+00:00')")
+    conn.commit()
+    conn.close()
+
+    # 升级启动：init_db 自动补 executed_at 列
+    c = TestClient(create_app())
+    cols = sqlite3.connect(path).execute(
+        "PRAGMA table_info(lockages)").fetchall()
+    assert any(row[1] == "executed_at" for row in cols)
+
+    cur = c.get("/current").json()
+    assert cur["pending_finalize"] is True
+    assert cur["lockage"]["reported"] == ["A", "B"]
+    # 照原船单办结：无须重新回报
+    r = c.post("/finalize").json()
+    assert r["finalized"] is True
+    assert sorted(r["executed"]["passed_ships"]) == ["s1", "s2"]
+    assert r["executed"]["levels"] == {"A": "down", "B": "up"}
+    assert c.get("/state").json()["queues"]["up"] == []
+
+
+def test_finalize_when_nothing_pending(client):
+    _config(client)
+    _ship(client, "s1", "up", 10)
+    client.post("/open")
+    r = client.post("/finalize").json()
+    assert r["finalized"] is False
+    assert r["awaiting_reports"] == ["A"] or r["awaiting_reports"] == []
+    # 未报齐时不能越权办结
+    assert r["awaiting_reports"] == ["A"]
+
+
+def test_last_report_and_execution_are_one_transaction(tmp_path, monkeypatch,
+                                                        client):
+    """末报落库与办结不可拆分：办结中途失败则整笔回滚，不留半截状态。"""
+    _config(client)
+    _ship(client, "s1", "up", 50)
+    _ship(client, "s2", "down", 60)
+    client.post("/open")
+    assert _report(client, 1, "A").json()["advanced"] is False
+
+    from lockapp import db as dbmod
+
+    def boom(conn, plan_id, lk):
+        raise RuntimeError("模拟办结中途进程失败")
+
+    original = dbmod._execute_lockage
+    monkeypatch.setattr(dbmod, "_execute_lockage", boom)
+    with pytest.raises(RuntimeError):
+        _report(client, 1, "B")
+    # 末报也必须回滚：库里不能出现「已报齐未办结」的半截状态
+    assert client.get("/current").json()["lockage"]["reported"] == ["A"]
+    st = client.get("/state").json()
+    assert [s["ship_id"] for s in st["queues"]["up"]] == ["s1"]
+    levels = {c["id"]: c["level"] for c in st["config"]["chambers"]}
+    assert levels == {"A": "up", "B": "down"}
+
+    # 恢复后重发末报：正常办结，且只执行一次
+    monkeypatch.setattr(dbmod, "_execute_lockage", original)
+    r = _report(client, 1, "B").json()
+    assert r["advanced"] and r["plan_status"] == "done"
+    assert sorted(r["executed"]["passed_ships"]) == ["s1", "s2"]
+
+
 def test_reset(client):
     _config(client)
     _ship(client, "s1", "up", 10)
@@ -241,3 +460,21 @@ def test_reset(client):
     st = client.get("/state").json()
     assert st["queues"]["up"] == [] and st["active_plan"] is None
     assert st["config"] is not None  # 参数保留
+
+
+def test_plan_view_reports_pending_finalize_on_state(client, tmp_path,
+                                                     monkeypatch):
+    # /state 与 /plan 也能看出待办结（值班员不必只依赖 /current）
+    _config(client)
+    _ship(client, "s1", "up", 50)
+    _ship(client, "s2", "down", 60)
+    client.post("/open")
+    _report(client, 1, "A")
+    path = db._PATH
+    _record_last_report_without_execute(path, 1, "B")
+
+    st = client.get("/state").json()
+    lk = st["active_plan"]["lockages"][0]
+    assert lk["reported"] == ["A", "B"]
+    assert lk["pending_finalize"] is True
+    assert st["active_plan"]["current_no"] == 1
