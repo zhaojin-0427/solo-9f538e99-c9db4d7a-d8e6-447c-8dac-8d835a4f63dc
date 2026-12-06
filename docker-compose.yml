@@ -1,0 +1,13 @@
+services:
+  lock-drill:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      LOCK_DB_PATH: /data/lock.db
+    volumes:
+      - lockdata:/data   # SQLite 落卷，容器重启后在办闸次可续办
+    restart: unless-stopped
+
+volumes:
+  lockdata:
